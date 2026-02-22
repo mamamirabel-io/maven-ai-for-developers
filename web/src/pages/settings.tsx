@@ -54,7 +54,7 @@ export default function SettingsPage() {
         target_language: targetLanguage,
       })
       toast.success('Settings saved successfully!')
-    } catch (error) {
+    } catch {
       toast.error('Failed to save settings')
     }
   }

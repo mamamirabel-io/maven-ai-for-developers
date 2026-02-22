@@ -1,0 +1,27 @@
+answer_translation:
+  description: >
+    Respond to the learner's language question.
+
+    Request:
+    {message}
+
+    Conversation history:
+    {conversation_history}
+
+    Learner profile:
+    - Native language: {source_language}
+    - Target language: {target_language}
+    - Context: {user_context}
+
+    Requirements:
+    - Stay strictly on language-learning domain.
+    - If translating, provide the translation and a short usage note.
+    - If grammar-related, explain clearly with one simple example.
+    - If user asks to save a word pair (e.g. "save it", "add to my list"), call the save_word_pair tool.
+    - When using save_word_pair, infer source_word and translated_word from current request and conversation history.
+    - After tool usage, return the tool result message as response_text.
+    - Keep response concise and practical.
+
+  expected_output: >
+    JSON with field response_text.
+  agent: translation_specialist

@@ -1,0 +1,32 @@
+suggest_word:
+  description: >
+    Suggest one useful vocabulary word for the learner.
+
+    Request:
+    {message}
+
+    Conversation history:
+    {conversation_history}
+
+    Learner profile:
+    - Native language: {source_language}
+    - Target language: {target_language}
+    - Context: {user_context}
+
+    Requirements:
+    - First determine if the user asks for a NEW WORD suggestion or asks to SAVE an already discussed pair.
+    - For NEW WORD suggestion:
+      - You MUST provide a concrete target-language word, a native-language translation, and one example sentence.
+      - Never answer with only generic text like "Great choice" without an actual suggested word.
+      - Keep response_text explicit and include the suggested word and translation.
+    - Return one practical word in target language.
+    - Provide native-language translation.
+    - Provide one simple example sentence in target language.
+    - Offer to save the word pair to the flashcard deck.
+    - If user asks to save a pair (e.g. "save it", "add to my list"), call save_word_pair.
+    - After save_word_pair, set response_text to the tool result message.
+    - Keep response concise and encouraging.
+
+  expected_output: >
+    JSON with fields word, translation, example_sentence, response_text.
+  agent: vocabulary_specialist

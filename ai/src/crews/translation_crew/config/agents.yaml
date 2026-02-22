@@ -10,4 +10,4 @@ translator:
     that help language learners understand how to use the word in real situations.
     You consider the user's native language and learning preferences to tailor your
     translations accordingly.
-  model: "deepseek/deepseek-chat"
+  model: "groq/llama-3.3-70b-versatile"

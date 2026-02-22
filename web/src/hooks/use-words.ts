@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { supabase } from '@/lib/supabase'
 import type { Database } from '@/lib/database.types'
 
@@ -14,11 +14,7 @@ export function useWords() {
 
   const totalPages = Math.ceil(totalCount / ITEMS_PER_PAGE)
 
-  useEffect(() => {
-    fetchWords()
-  }, [currentPage])
-
-  const fetchWords = async () => {
+  const fetchWords = useCallback(async () => {
     try {
       setLoading(true)
 
@@ -50,7 +46,11 @@ export function useWords() {
     } finally {
       setLoading(false)
     }
-  }
+  }, [currentPage])
+
+  useEffect(() => {
+    fetchWords()
+  }, [fetchWords])
 
   const goToNextPage = () => {
     setCurrentPage((prev) => Math.min(prev + 1, totalPages))

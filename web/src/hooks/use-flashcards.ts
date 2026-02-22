@@ -84,7 +84,13 @@ export function useFlashcards() {
 
       // Prioritize words: due for review > new words > future words
       const now = new Date().toISOString()
-      const processedWords = (wordsData || []).map((word: any) => {
+      type ProcessedWord = Word & {
+        nextReview: string
+        isDue: boolean
+        isNew: boolean
+      }
+
+      const processedWords: ProcessedWord[] = (wordsData || []).map((word) => {
         const progress = progressMap.get(word.id)
         return {
           id: word.id,
@@ -97,7 +103,7 @@ export function useFlashcards() {
       })
 
       // Sort: due cards first, then new cards, then future cards
-      processedWords.sort((a: any, b: any) => {
+      processedWords.sort((a, b) => {
         if (a.isDue && !b.isDue) return -1
         if (!a.isDue && b.isDue) return 1
         if (a.isNew && !b.isNew) return -1

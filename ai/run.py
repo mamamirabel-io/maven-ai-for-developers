@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import warnings
 import traceback
 from functools import wraps
@@ -7,14 +8,23 @@ from typing import Optional
 
 from flask import Flask, request, jsonify
 from flask_cors import CORS
+from openinference.instrumentation import using_session
+from openinference.semconv.trace import SpanAttributes
 from supabase import create_client, Client
 
 from crews.random_phrase_crew.crew import RandomPhraseCrew
 from crews.random_phrase_crew.schemas import PhraseOutput
+from crews.tutor_router_crew.crew import TutorRouterCrew
+from crews.tutor_router_crew.schemas import TutorRouterDecision
+from crews.tutor_translation_crew.crew import TutorTranslationCrew
+from crews.tutor_translation_crew.schemas import TutorTextResponse
+from crews.tutor_vocabulary_crew.crew import TutorVocabularyCrew
+from crews.tutor_vocabulary_crew.schemas import TutorVocabularyResponse
 from crews.translation_crew.crew import TranslationCrew
 from crews.translation_crew.schemas import TranslationOutput
+from crews.tools.save_word_pair_tool import SaveWordPairTool
 
-from lib.tracer import traceable
+from lib.tracer import traceable, tracer
 
 warnings.filterwarnings("ignore", category=SyntaxWarning, module="pysbd")
 
@@ -40,6 +50,55 @@ CORS(app, resources={
 SUPABASE_URL = os.getenv("SUPABASE_URL", "http://127.0.0.1:54321")
 SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY", "")
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
+AI_REQUEST_TIMEOUT_SECONDS = int(os.getenv("AI_REQUEST_TIMEOUT_SECONDS", "45"))
+
+
+def is_rate_limit_error(error: Exception) -> bool:
+    """Detect provider rate-limit errors from exception metadata/text."""
+    status_code = getattr(error, "status_code", None)
+    if status_code == 429:
+        return True
+
+    error_text = str(error).lower()
+    rate_limit_markers = [
+        "rate limit",
+        "too many requests",
+        "429",
+        "quota exceeded",
+    ]
+    return any(marker in error_text for marker in rate_limit_markers)
+
+
+def build_error_response(error: Exception) -> tuple[dict, int]:
+    """Build consistent, user-friendly API error payloads."""
+    if isinstance(error, asyncio.TimeoutError):
+        return {
+            "code": "TIMEOUT",
+            "error": "The AI service is taking longer than expected. Please try again.",
+        }, 504
+
+    if is_rate_limit_error(error):
+        return {
+            "code": "RATE_LIMITED",
+            "error": "Too many requests right now. Please wait a moment and try again.",
+        }, 429
+
+    return {
+        "code": "AI_SERVICE_ERROR",
+        "error": "Something went wrong while contacting the AI service. Please try again.",
+    }, 500
+
+
+def log_api_error(endpoint: str, error: Exception) -> None:
+    print(f"\n=== ERROR in {endpoint} ===")
+    print(f"Error: {str(error)}")
+    print(traceback.format_exc())
+    print("=== END ERROR ===")
+
+
+async def kickoff_with_timeout(coroutine):
+    """Run a CrewAI coroutine with global timeout protection."""
+    return await asyncio.wait_for(coroutine, timeout=AI_REQUEST_TIMEOUT_SECONDS)
 
 
 def require_auth(f):
@@ -121,7 +180,9 @@ async def generate_random_phrase(words: list[str], user_context: str) -> PhraseO
         'user_context': jsonify(user_context).get_data(as_text=True)
     }
 
-    result = await RandomPhraseCrew().crew().kickoff_async(inputs=inputs)
+    result = await kickoff_with_timeout(
+        RandomPhraseCrew().crew().kickoff_async(inputs=inputs)
+    )
 
     # CrewAI returns a result with a .pydantic attribute containing the Pydantic model
     if hasattr(result, 'pydantic'):
@@ -157,7 +218,9 @@ async def translate_word(
         'user_context': user_context or ""
     }
 
-    result = await TranslationCrew().crew().kickoff_async(inputs=inputs)
+    result = await kickoff_with_timeout(
+        TranslationCrew().crew().kickoff_async(inputs=inputs)
+    )
 
     # CrewAI returns a result with a .pydantic attribute containing the Pydantic model
     if hasattr(result, 'pydantic'):
@@ -172,6 +235,267 @@ async def translate_word(
         alternative_translations=[],
         examples=[],
         notes=""
+    )
+
+
+def format_conversation_history(history: list[dict]) -> str:
+    """Serialize conversation history to plain text for prompt context."""
+    if not history:
+        return ""
+
+    lines: list[str] = []
+    for message in history:
+        role = str(message.get("role", "user")).strip().lower()
+        content = str(message.get("content", "")).strip()
+        if not content:
+            continue
+        speaker = "User" if role == "user" else "Assistant"
+        lines.append(f"{speaker}: {content}")
+
+    return "\n".join(lines)
+
+
+def is_affirmative_response(message: str) -> bool:
+    lowered = message.strip().lower()
+    affirmative_markers = {
+        "yes",
+        "yeah",
+        "yep",
+        "sure",
+        "ok",
+        "okay",
+        "please do",
+        "do it",
+        "sounds good",
+        "absolutely",
+    }
+    return lowered in affirmative_markers
+
+
+def assistant_recently_prompted_save(history: list[dict]) -> bool:
+    if not history:
+        return False
+
+    prompt_markers = [
+        "would you like to save",
+        "save this word pair",
+        "save this pair",
+        "save it",
+        "add to your flashcard",
+        "add it to your",
+    ]
+
+    for message in reversed(history):
+        role = str(message.get("role", "")).strip().lower()
+        if role != "assistant":
+            continue
+
+        content = str(message.get("content", "")).strip().lower()
+        if not content:
+            continue
+
+        return any(marker in content for marker in prompt_markers)
+
+    return False
+
+
+def is_save_request(message: str, history: Optional[list[dict]] = None) -> bool:
+    lowered = message.strip().lower()
+    save_markers = [
+        "save",
+        "add to my list",
+        "add to flashcard",
+        "add to deck",
+        "save it",
+    ]
+
+    if any(marker in lowered for marker in save_markers):
+        return True
+
+    if is_affirmative_response(message) and assistant_recently_prompted_save(history or []):
+        return True
+
+    return False
+
+
+def has_valid_vocabulary_payload(result: TutorVocabularyResponse) -> bool:
+    return bool(result.word.strip()) and bool(result.translation.strip())
+
+
+def has_valid_latest_vocabulary_payload(payload: dict) -> bool:
+    return bool(str(payload.get("word", "")).strip()) and bool(str(payload.get("translation", "")).strip())
+
+
+def extract_latest_vocabulary_from_history(history: list[dict]) -> Optional[dict]:
+    """Best-effort extraction of the latest suggested pair from assistant messages."""
+    if not history:
+        return None
+
+    patterns = [
+        re.compile(r"word:\s*([^,.;\n]+),\s*which\s+translates\s+to\s+([^,.;\n]+)", re.IGNORECASE),
+        re.compile(r"'([^']+)'\s+translates\s+to\s+'([^']+)'", re.IGNORECASE),
+        re.compile(r"\b([^\s,.;:]{2,})\b\s*(?:→|->)\s*\b([^\s,.;:]{2,})\b", re.IGNORECASE),
+    ]
+
+    for message in reversed(history):
+        role = str(message.get("role", "")).strip().lower()
+        if role != "assistant":
+            continue
+
+        content = str(message.get("content", "")).strip()
+        if not content:
+            continue
+
+        lowered = content.lower()
+        if (
+            "i've saved" in lowered
+            or "already in your flashcard deck" in lowered
+            or "saved to your flashcard deck" in lowered
+        ):
+            continue
+
+        for pattern in patterns:
+            match = pattern.search(content)
+            if not match:
+                continue
+
+            word = (match.group(1) or "").strip()
+            translation = (match.group(2) or "").strip()
+
+            if word and translation:
+                return {
+                    "word": word,
+                    "translation": translation,
+                    "example_sentence": "",
+                }
+
+    return None
+
+
+def save_latest_vocabulary_pair(
+    user_id: str,
+    user_token: str,
+    latest_vocabulary: dict,
+) -> str:
+    tool = SaveWordPairTool(user_id=user_id, user_token=user_token)
+    return tool.run(
+        source_word=str(latest_vocabulary.get("translation", "")),
+        translated_word=str(latest_vocabulary.get("word", "")),
+        context_sentence=str(latest_vocabulary.get("example_sentence", "") or ""),
+    )
+
+
+@traceable
+async def route_tutor_message(
+    message: str,
+    source_language: str,
+    target_language: str,
+    user_context: str,
+    conversation_history: str,
+    trace_session_id: str = "",
+) -> TutorRouterDecision:
+    """Run the tutor router to classify message intent."""
+    inputs = {
+        "message": message,
+        "source_language": source_language,
+        "target_language": target_language,
+        "user_context": user_context or "",
+        "conversation_history": conversation_history or "",
+    }
+
+    result = await kickoff_with_timeout(
+        TutorRouterCrew().crew().kickoff_async(inputs=inputs)
+    )
+    if hasattr(result, "pydantic"):
+        return result.pydantic
+
+    text_result = str(result).lower()
+    if "vocabulary" in text_result:
+        intent = "vocabulary"
+    elif "off_topic" in text_result or "off-topic" in text_result:
+        intent = "off_topic"
+    else:
+        intent = "translation"
+
+    return TutorRouterDecision(
+        intent=intent,
+        normalized_query=message,
+        assistant_response=""
+        if intent != "off_topic"
+        else "I can only help with language learning topics. Ask me about translations, grammar, or vocabulary.",
+        reasoning="fallback parsing",
+    )
+
+
+@traceable
+async def handle_translation_intent(
+    message: str,
+    source_language: str,
+    target_language: str,
+    user_context: str,
+    conversation_history: str,
+    user_id: str,
+    user_token: str,
+    trace_session_id: str = "",
+) -> TutorTextResponse:
+    """Generate a response for translation/grammar intent."""
+    inputs = {
+        "message": message,
+        "source_language": source_language,
+        "target_language": target_language,
+        "user_context": user_context or "",
+        "conversation_history": conversation_history or "",
+    }
+
+    translation_crew = TutorTranslationCrew()
+    translation_crew.user_id = user_id
+    translation_crew.user_token = user_token
+
+    result = await kickoff_with_timeout(
+        translation_crew.crew().kickoff_async(inputs=inputs)
+    )
+    if hasattr(result, "pydantic"):
+        return result.pydantic
+
+    return TutorTextResponse(response_text=str(result))
+
+
+@traceable
+async def handle_vocabulary_intent(
+    message: str,
+    source_language: str,
+    target_language: str,
+    user_context: str,
+    conversation_history: str,
+    user_id: str,
+    user_token: str,
+    trace_session_id: str = "",
+) -> TutorVocabularyResponse:
+    """Generate a response for vocabulary suggestion intent."""
+    inputs = {
+        "message": message,
+        "source_language": source_language,
+        "target_language": target_language,
+        "user_context": user_context or "",
+        "conversation_history": conversation_history or "",
+    }
+
+    vocabulary_crew = TutorVocabularyCrew()
+    vocabulary_crew.user_id = user_id
+    vocabulary_crew.user_token = user_token
+
+    result = await kickoff_with_timeout(
+        vocabulary_crew.crew().kickoff_async(inputs=inputs)
+    )
+    if hasattr(result, "pydantic"):
+        return result.pydantic
+
+    fallback_text = str(result)
+    return TutorVocabularyResponse(
+        word="",
+        translation="",
+        example_sentence="",
+        response_text=fallback_text,
     )
 
 
@@ -225,11 +549,9 @@ async def get_random_phrase():
         return jsonify(result.model_dump()), 200
 
     except Exception as e:
-        print(f"\n=== ERROR in /api/random-phrase ===")
-        print(f"Error: {str(e)}")
-        print(traceback.format_exc())
-        print("=== END ERROR ===")
-        return jsonify({"error": f"An error occurred: {str(e)}"}), 500
+        log_api_error("/api/random-phrase", e)
+        payload, status_code = build_error_response(e)
+        return jsonify(payload), status_code
 
 
 @app.route("/api/translate", methods=["POST"])
@@ -307,11 +629,217 @@ async def translate():
         return jsonify(result.model_dump()), 200
 
     except Exception as e:
-        print(f"\n=== ERROR in /api/translate ===")
-        print(f"Error: {str(e)}")
-        print(traceback.format_exc())
-        print("=== END ERROR ===")
-        return jsonify({"error": f"An error occurred: {str(e)}"}), 500
+        log_api_error("/api/translate", e)
+        payload, status_code = build_error_response(e)
+        return jsonify(payload), status_code
+
+
+@app.route("/api/chat", methods=["POST"])
+@require_auth
+async def tutor_chat():
+    """Handle Smart Tutor chat by routing to specialized crews."""
+    try:
+        data = request.get_json()
+
+        if not data or "message" not in data:
+            return jsonify({"error": "Request body must include 'message'"}), 400
+
+        message = str(data.get("message", "")).strip()
+        history = data.get("history", [])
+        chat_id = str(data.get("chat_id", "")).strip()
+        latest_vocabulary = data.get("latest_vocabulary", {})
+
+        if not message:
+            return jsonify({"error": "'message' cannot be empty"}), 400
+
+        if history is None:
+            history = []
+        if not isinstance(history, list):
+            return jsonify({"error": "'history' must be an array of messages"}), 400
+
+        user_id = request.user.id
+        auth_header = request.headers.get("Authorization")
+        token = auth_header.split(" ")[1] if " " in auth_header else auth_header
+        user_profile = await get_user_profile(user_id, token)
+
+        trace_session_id = chat_id or f"chat-session-{user_id}"
+
+        source_language = (
+            user_profile.get("native_language", "English")
+            if user_profile
+            else "English"
+        )
+        target_language = (
+            user_profile.get("target_language", "Spanish")
+            if user_profile
+            else "Spanish"
+        )
+        user_context = user_profile.get("context", "") if user_profile else ""
+        conversation_history = format_conversation_history(history)
+
+        with using_session(trace_session_id):
+            with tracer.start_as_current_span(
+                "tutor_chat_handler",
+                attributes={
+                    SpanAttributes.OPENINFERENCE_SPAN_KIND: "chain",
+                    SpanAttributes.SESSION_ID: trace_session_id,
+                    "wordpan.chat_id": chat_id,
+                    "wordpan.user_id": str(user_id),
+                    "wordpan.history_count": len(history),
+                    "wordpan.message_length": len(message),
+                },
+            ) as span:
+                trace_id = format(span.get_span_context().trace_id, "032x")
+
+                routing = await route_tutor_message(
+                    message=message,
+                    source_language=source_language,
+                    target_language=target_language,
+                    user_context=user_context,
+                    conversation_history=conversation_history,
+                    trace_session_id=trace_session_id,
+                )
+
+                span.set_attribute("wordpan.intent", routing.intent)
+                normalized_query = routing.normalized_query or message
+
+                save_requested = is_save_request(message, history)
+
+                if save_requested:
+                    if not (
+                        isinstance(latest_vocabulary, dict)
+                        and has_valid_latest_vocabulary_payload(latest_vocabulary)
+                    ):
+                        history_fallback = extract_latest_vocabulary_from_history(history)
+                        if history_fallback and has_valid_latest_vocabulary_payload(history_fallback):
+                            latest_vocabulary = history_fallback
+
+                    if not (
+                        isinstance(latest_vocabulary, dict)
+                        and has_valid_latest_vocabulary_payload(latest_vocabulary)
+                    ):
+                        return jsonify(
+                            {
+                                "code": "SAVE_CONTEXT_MISSING",
+                                "intent": "vocabulary",
+                                "response_type": "save_confirmation",
+                                "message": (
+                                    "I don't have a recent word suggestion to save yet. "
+                                    "Ask me for a new word first, then say 'save it'."
+                                ),
+                                "trace_id": trace_id,
+                            }
+                        ), 400
+
+                    save_message = save_latest_vocabulary_pair(
+                        user_id=str(user_id),
+                        user_token=token,
+                        latest_vocabulary=latest_vocabulary,
+                    )
+                    return jsonify(
+                        {
+                            "intent": "vocabulary",
+                            "response_type": "save_confirmation",
+                            "message": save_message,
+                            "trace_id": trace_id,
+                        }
+                    ), 200
+
+                if routing.intent == "off_topic":
+                    return jsonify(
+                        {
+                            "intent": "off_topic",
+                            "response_type": "text",
+                            "message": routing.assistant_response,
+                            "trace_id": trace_id,
+                        }
+                    ), 200
+
+                if routing.intent == "vocabulary":
+
+                    vocab_result = await handle_vocabulary_intent(
+                        message=normalized_query,
+                        source_language=source_language,
+                        target_language=target_language,
+                        user_context=user_context,
+                        conversation_history=conversation_history,
+                        user_id=str(user_id),
+                        user_token=token,
+                        trace_session_id=trace_session_id,
+                    )
+
+                    if not save_requested and not has_valid_vocabulary_payload(vocab_result):
+                        retry_result = await handle_vocabulary_intent(
+                            message=(
+                                f"{normalized_query}\n"
+                                "Please provide one concrete word suggestion with translation and example sentence."
+                            ),
+                            source_language=source_language,
+                            target_language=target_language,
+                            user_context=user_context,
+                            conversation_history=conversation_history,
+                            user_id=str(user_id),
+                            user_token=token,
+                            trace_session_id=trace_session_id,
+                        )
+                        if has_valid_vocabulary_payload(retry_result):
+                            vocab_result = retry_result
+
+                    if not save_requested and not has_valid_vocabulary_payload(vocab_result):
+                        return jsonify(
+                            {
+                                "code": "INVALID_MODEL_OUTPUT",
+                                "error": "I couldn't generate a concrete word suggestion this time. Please ask again.",
+                                "trace_id": trace_id,
+                            }
+                        ), 502
+
+                    response_type = "vocabulary_card"
+                    if save_requested:
+                        response_type = "save_confirmation"
+
+                    return jsonify(
+                        {
+                            "intent": "vocabulary",
+                            "response_type": response_type,
+                            "message": vocab_result.response_text,
+                            "trace_id": trace_id,
+                            "vocabulary": {
+                                "word": vocab_result.word,
+                                "translation": vocab_result.translation,
+                                "example_sentence": vocab_result.example_sentence,
+                            },
+                        }
+                    ), 200
+
+                translation_result = await handle_translation_intent(
+                message=normalized_query,
+                source_language=source_language,
+                target_language=target_language,
+                user_context=user_context,
+                conversation_history=conversation_history,
+                    user_id=str(user_id),
+                    user_token=token,
+                    trace_session_id=trace_session_id,
+                )
+
+                response_type = "text"
+                if save_requested:
+                    response_type = "save_confirmation"
+
+                return jsonify(
+                    {
+                        "intent": "translation",
+                        "response_type": response_type,
+                        "message": translation_result.response_text,
+                        "trace_id": trace_id,
+                    }
+                ), 200
+
+    except Exception as e:
+        log_api_error("/api/chat", e)
+        payload, status_code = build_error_response(e)
+        return jsonify(payload), status_code
 
 
 if __name__ == "__main__":

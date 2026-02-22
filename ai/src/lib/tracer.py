@@ -10,22 +10,26 @@ from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 
-from openinference.instrumentation.crewai import CrewAIInstrumentor
-from openinference.instrumentation.litellm import LiteLLMInstrumentor
-
 from phoenix.otel import register
 
 PROJECT_NAME = os.getenv("PHOENIX_PROJECT_NAME")
 PHOENIX_COLLECTOR_ENDPOINT = os.getenv("PHOENIX_COLLECTOR_ENDPOINT")
 
-# Setup Phoenix tracer provider
-tracer_provider = register(project_name=PROJECT_NAME)
-tracer_provider.add_span_processor(SimpleSpanProcessor(OTLPSpanExporter(PHOENIX_COLLECTOR_ENDPOINT)))
-CrewAIInstrumentor().instrument(tracer_provider=tracer_provider)
-LiteLLMInstrumentor().instrument(tracer_provider=tracer_provider)
+# Setup Phoenix tracer provider (similar to workshop demo 006)
+tracer_provider = register(
+    project_name=PROJECT_NAME,
+    auto_instrument=True,
+    batch=True,
+    set_global_tracer_provider=False,
+)
 
-# Get tracer
-tracer = trace.get_tracer(__name__)
+if PHOENIX_COLLECTOR_ENDPOINT:
+    tracer_provider.add_span_processor(
+        SimpleSpanProcessor(OTLPSpanExporter(PHOENIX_COLLECTOR_ENDPOINT))
+    )
+
+# Get tracer from the configured provider
+tracer = tracer_provider.get_tracer(__name__)
 
 P = ParamSpec('P')
 T = TypeVar('T')
@@ -48,7 +52,7 @@ def traceable(func: Callable[P, T]) -> Callable[P, T]:
     """
     @functools.wraps(func)
     def sync_wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
-        session_id = str(uuid.uuid4())
+        session_id = str(kwargs.pop("trace_session_id", "") or uuid.uuid4())
 
         with tracer.start_as_current_span(
                 name=func.__name__,
@@ -63,7 +67,7 @@ def traceable(func: Callable[P, T]) -> Callable[P, T]:
 
     @functools.wraps(func)
     async def async_wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
-        session_id = str(uuid.uuid4())
+        session_id = str(kwargs.pop("trace_session_id", "") or uuid.uuid4())
 
         with tracer.start_as_current_span(
             name=func.__name__,

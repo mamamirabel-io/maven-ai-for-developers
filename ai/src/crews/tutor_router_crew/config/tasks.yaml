@@ -1,0 +1,27 @@
+classify_intent:
+  description: >
+    You are routing one user message inside a language-learning chat.
+
+    User message:
+    {message}
+
+    Conversation history:
+    {conversation_history}
+
+    User profile:
+    - Native language: {source_language}
+    - Target language: {target_language}
+    - Context: {user_context}
+
+    Rules:
+    1. If the user asks for translation, grammar, conjugation, sentence correction, or wording, intent = "translation".
+    2. If the user asks for a new word, word suggestion, practice word, or vocabulary item, intent = "vocabulary".
+    3. If user asks unrelated things (recipes, coding, math, general knowledge not about language), intent = "off_topic".
+    4. For off_topic, return a helpful refusal in assistant_response and guide user back to language learning.
+    5. For translation/vocabulary, assistant_response should be an empty string.
+
+    Keep normalized_query concise and suitable for a specialist.
+
+  expected_output: >
+    JSON with fields intent, normalized_query, assistant_response, reasoning.
+  agent: tutor_router

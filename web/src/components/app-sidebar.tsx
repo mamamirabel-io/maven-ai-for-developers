@@ -6,6 +6,7 @@ import {
   IconSparkles,
   IconCards,
   IconSettings,
+  IconMessage,
 } from "@tabler/icons-react"
 
 import { NavDocuments } from "@/components/nav-documents"
@@ -50,6 +51,11 @@ const data = {
       name: "Flashcards",
       url: "/flashcards",
       icon: IconCards,
+    },
+    {
+      name: "Chat",
+      url: "/chat",
+      icon: IconMessage,
     },
     {
       name: "Settings",
