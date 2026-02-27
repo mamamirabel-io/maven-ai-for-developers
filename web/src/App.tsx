@@ -10,6 +10,7 @@ import RandomPhrasePage from './pages/random-phrase'
 import FlashcardsPage from './pages/flashcards'
 import SettingsPage from './pages/settings'
 import ChatPage from './pages/chat'
+import VoiceGamePage from './pages/voice-game'
 
 function App() {
   return (
@@ -29,6 +30,7 @@ function App() {
             <Route path="/random-phrase" element={<RandomPhrasePage />} />
             <Route path="/flashcards" element={<FlashcardsPage />} />
             <Route path="/chat" element={<ChatPage />} />
+            <Route path="/voice-game" element={<VoiceGamePage />} />
             <Route path="/settings" element={<SettingsPage />} />
           </Route>
 

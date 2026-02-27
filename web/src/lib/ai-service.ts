@@ -50,6 +50,13 @@ export interface LatestVocabularyPayload {
   example_sentence?: string
 }
 
+export interface LiveKitConnectionDetails {
+  server_url: string
+  room_name: string
+  participant_name: string
+  participant_token: string
+}
+
 function mapApiError(status: number, payload: ApiErrorPayload): string {
   const code = payload.code || ''
   const backendMessage = payload.error
@@ -205,6 +212,32 @@ export async function sendTutorMessage(
   if (!response.ok) {
     const errorData = await response.json().catch(() => ({ error: 'Unknown error' })) as ApiErrorPayload
     throw new Error(mapApiError(response.status, errorData))
+  }
+
+  return response.json()
+}
+
+export async function createLiveKitConnection(roomName?: string): Promise<LiveKitConnectionDetails> {
+  const { data: { session } } = await supabase.auth.getSession()
+
+  if (!session) {
+    throw new Error('User must be authenticated to start the voice game')
+  }
+
+  const response = await fetchWithTimeout(`${AI_SERVICE_URL}/api/livekit/token`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${session.access_token}`,
+    },
+    body: JSON.stringify({
+      ...(roomName ? { room_name: roomName } : {}),
+    }),
+  })
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({ error: 'Unknown error' })) as ApiErrorPayload
+    throw new Error(errorData.error || 'Failed to create voice session')
   }
 
   return response.json()

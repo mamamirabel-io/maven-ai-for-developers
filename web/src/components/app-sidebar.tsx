@@ -7,6 +7,7 @@ import {
   IconCards,
   IconSettings,
   IconMessage,
+  IconMicrophone,
 } from "@tabler/icons-react"
 
 import { NavDocuments } from "@/components/nav-documents"
@@ -56,6 +57,11 @@ const data = {
       name: "Chat",
       url: "/chat",
       icon: IconMessage,
+    },
+    {
+      name: "Voice Game",
+      url: "/voice-game",
+      icon: IconMicrophone,
     },
     {
       name: "Settings",

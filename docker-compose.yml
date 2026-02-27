@@ -42,6 +42,19 @@ services:
       timeout: 10s
       retries: 25
 
+  voice-agent:
+    build:
+      context: ./ai
+      dockerfile: Dockerfile
+    env_file: ./ai/.env
+    depends_on:
+      - phoenix
+    networks:
+      - default
+    volumes:
+      - ./ai:/app
+    command: ["uv", "run", "--frozen", "python", "src/voice_agent.py", "start"]
+
   phoenix:
     image: arizephoenix/phoenix:version-12.4.0
     env_file: ./phoenix/.env

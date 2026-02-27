@@ -158,6 +158,15 @@ uv sync
 uv run python run.py
 ```
 
+#### Voice Agent Worker Only
+```bash
+cd ai
+uv sync
+uv run python src/voice_agent.py start
+```
+
+This worker runs the LiveKit voice game backend used in Assignment 2.
+
 #### Supabase Only
 ```bash
 supabase start

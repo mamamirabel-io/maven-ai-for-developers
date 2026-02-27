@@ -1,5 +1,7 @@
 import asyncio
+import datetime
 import os
+import uuid
 import re
 import warnings
 import traceback
@@ -11,6 +13,7 @@ from flask_cors import CORS
 from openinference.instrumentation import using_session
 from openinference.semconv.trace import SpanAttributes
 from supabase import create_client, Client
+from livekit import api as livekit_api
 
 from crews.random_phrase_crew.crew import RandomPhraseCrew
 from crews.random_phrase_crew.schemas import PhraseOutput
@@ -840,6 +843,57 @@ async def tutor_chat():
         log_api_error("/api/chat", e)
         payload, status_code = build_error_response(e)
         return jsonify(payload), status_code
+
+
+@app.route("/api/livekit/token", methods=["POST"])
+@require_auth
+async def get_livekit_token():
+    """Create a short-lived LiveKit access token for the authenticated user."""
+    try:
+        if not os.getenv("LIVEKIT_URL"):
+            return jsonify({"error": "LIVEKIT_URL is not configured"}), 500
+
+        if not os.getenv("LIVEKIT_API_KEY") or not os.getenv("LIVEKIT_API_SECRET"):
+            return jsonify({"error": "LiveKit API credentials are not configured"}), 500
+
+        data = request.get_json(silent=True) or {}
+        requested_room = str(data.get("room_name", "")).strip()
+        room_name = requested_room or f"wordpan-voice-{uuid.uuid4().hex[:8]}"
+
+        user_id = str(request.user.id)
+        user_email = getattr(request.user, "email", "") or "wordpan-user"
+        participant_name = user_email.split("@")[0]
+        participant_identity = f"wordpan-{user_id}"
+
+        token = (
+            livekit_api.AccessToken()
+            .with_identity(participant_identity)
+            .with_name(participant_name)
+            .with_ttl(datetime.timedelta(minutes=30))
+            .with_grants(
+                livekit_api.VideoGrants(
+                    room_join=True,
+                    room=room_name,
+                    can_publish=True,
+                    can_subscribe=True,
+                    can_publish_data=True,
+                )
+            )
+            .to_jwt()
+        )
+
+        return jsonify(
+            {
+                "server_url": os.getenv("LIVEKIT_URL"),
+                "room_name": room_name,
+                "participant_name": participant_name,
+                "participant_token": token,
+            }
+        ), 200
+
+    except Exception as e:
+        log_api_error("/api/livekit/token", e)
+        return jsonify({"error": "Failed to create LiveKit token"}), 500
 
 
 if __name__ == "__main__":
